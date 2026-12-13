@@ -1,0 +1,91 @@
+# Run it by hand: Actions tab -> "Upload build to App Store Connect" -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_path:
+        description: "Path of the .ipa in this repo"
+        required: true
+        default: "app.ipa"
+
+permissions:
+  contents: read
+
+env:
+  # field rep academy in App Store Connect (App Information -> Apple ID)
+  ASC_APP_APPLE_ID: "6846356379"
+  # Bundle ID Base44 gave this app
+  EXPECTED_BUNDLE_ID: "com.base6b037dca0354b3162f379d2f.app"
+
+jobs:
+  upload:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Get the .ipa
+        uses: actions/checkout@v4
+
+      - name: Check the .ipa
+        id: info
+        env:
+          IPA: ${{ inputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$IPA" ]; then
+            echo "::error::No file at '$IPA'. Upload the .ipa from Base44 to this repo first."
+            exit 1
+          fi
+          mkdir -p /tmp/ipa && unzip -q -o "$IPA" -d /tmp/ipa
+          PLIST=$(ls -d /tmp/ipa/Payload/*.app)/Info.plist
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST")
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          echo "Bundle ID: $BUNDLE_ID  Version: $VERSION  Build: $BUILD"
+          if [ "$BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]; then
+            echo "::error::This .ipa is for $BUNDLE_ID, not $EXPECTED_BUNDLE_ID. Download the .ipa for Field Tech Academy from Base44."
+            exit 1
+          fi
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install the API key (removed at the end)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for v in ASC_KEY_ID ASC_KEY_P8 ASC_ISSUER_ID; do
+            if [ -z "${!v}" ]; then echo "::error::Repository secret $v is missing."; exit 1; fi
+          done
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s\n' "$ASC_KEY_P8" > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          chmod 600 ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+
+      - name: Validate with Apple
+        env:
+          IPA: ${{ inputs.ipa_path }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcrun altool --validate-app -f "$IPA" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Upload to App Store Connect
+        env:
+          IPA: ${{ inputs.ipa_path }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcrun altool --upload-package "$IPA" -t ios \
+            --apple-id "$ASC_APP_APPLE_ID" \
+            --bundle-id "${{ steps.info.outputs.bundle_id }}" \
+            --bundle-version "${{ steps.info.outputs.build }}" \
+            --bundle-short-version-string "${{ steps.info.outputs.version }}" \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          echo "Uploaded. Apple usually takes 5-30 minutes to process it before it shows under Build in App Store Connect."
+
+      - name: Remove the API key
+        if: always()
+        run: rm -rf ~/.appstoreconnect /tmp/ipa
+
